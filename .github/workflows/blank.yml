@@ -83,7 +83,7 @@ jobs:
         run: |
            git config --local user.name "${{ github.actor }}"
            git config --local user.email "${{ github.actor }}@users.noreply.github.com"
-           git add -A  -- epg.xml epg.xml.xz
+           git add  epg.xml epg.xml.xz
 
            git diff --cached --quiet || git commit -m "New EPG data from job ${{ github.run_number }}"
 
