@@ -101,7 +101,7 @@ jobs:
             # Push changes
             git push origin "${{ github.ref_name }}"
 
-      - name: Upload release asset
+      - name: Upload release  epg.xml.xz
         uses: svenstaro/upload-release-action@v2
         with:
           repo_token: ${{ secrets.GITHUB_TOKEN }}
@@ -109,3 +109,13 @@ jobs:
           asset_name: "epg.xml.xz"
           tag: "epg"
           overwrite: true
+          
+      - name: Upload epg.xml
+        uses: svenstaro/upload-release-action@v2
+        with:
+           repo_token: ${{ secrets.GITHUB_TOKEN }}
+           file: "./epg.xml"
+           asset_name: "epg.xml"
+           tag: "epg"
+           overwrite: true
+
