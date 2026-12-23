@@ -63,15 +63,23 @@ jobs:
           print(f"XML valid: {len(channels)} channels, {len(programmes)} programmes")
           PY
 
-      - name: Commit and push updated EPG
+       - name: commit 
         run: |
-          if git diff --quiet -- epg.xml; then
-            echo "epg.xml has no changes; nothing to commit."
-            exit 0
-          fi
-
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add epg.xml
-          git commit -m "Update EPG"
-          git push
+          git config --local user.name ${{ github.actor }}
+          git config --local user.email "${{ github.actor }}@users.noreply.github.com"
+          git add *
+          git commit -m "new data from job ${{ github.run_number }}"
+          git pull origin "${{ github.ref }}" --autostash --rebase -Xours
+          git push origin "${{ github.ref }}"
+          git log --name-only
+          git status
+          
+      - name: Upload
+        uses: svenstaro/upload-release-action@v4
+        with:
+          repo_token: ${{ secrets.GITHUB_TOKEN }}
+          file: "./epg.xml"
+          asset_name: "epg.xml"
+          tag: 'epg'
+          overwrite: true
+      
