@@ -82,15 +82,20 @@ jobs:
 
       - name: Commit changes
         run: |
-          git config --local user.name "${{ github.actor }}"
-          git config --local user.email "${{ github.actor }}@users.noreply.github.com"
+           git config --local user.name "${{ github.actor }}"
+           git config --local user.email "${{ github.actor }}@users.noreply.github.com"
+           git add -A
 
-          git add epg.*.*
+           git diff --cached --quiet || git commit -m "New EPG data from job ${{ github.run_number }}"
 
-          git commit -m "New EPG data from job ${{ github.run_number }}" || echo "No changes to commit"
+           # Remove any remaining uncommitted changes
+           git reset --hard HEAD
 
-          git pull --rebase origin "${{ github.ref_name }}"
-          git push origin "${{ github.ref_name }}"
+           # Synchronize with remote
+           git pull --rebase origin "${{ github.ref_name }}"
+
+            # Push changes
+            git push origin "${{ github.ref_name }}"
 
       - name: Upload release asset
         uses: svenstaro/upload-release-action@v2
