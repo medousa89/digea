@@ -1,3 +1,4 @@
+
 name: Update combined EPG
 
 on:
@@ -21,6 +22,8 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          ref: ${{ github.ref_name }}
 
       - name: Set up Python
         uses: actions/setup-python@v5
@@ -45,6 +48,7 @@ jobs:
 
           path = "epg.xml"
           root = ET.parse(path).getroot()
+
           assert root.tag == "tv", f"Unexpected root element: {root.tag}"
 
           channels = root.findall("channel")
@@ -52,34 +56,33 @@ jobs:
           ids = [channel.attrib["id"] for channel in channels]
 
           assert len(ids) == len(set(ids)), "Duplicate channel IDs found"
+
           known_ids = set(ids)
           dangling = [
               programme.attrib.get("channel")
               for programme in programmes
               if programme.attrib.get("channel") not in known_ids
           ]
+
           assert not dangling, f"Programmes reference unknown channels: {dangling[:5]}"
 
           print(f"XML valid: {len(channels)} channels, {len(programmes)} programmes")
           PY
 
-       - name: commit 
+      - name: Commit changes
         run: |
-          git config --local user.name ${{ github.actor }}
+          git config --local user.name "${{ github.actor }}"
           git config --local user.email "${{ github.actor }}@users.noreply.github.com"
-          git add *
-          git commit -m "new data from job ${{ github.run_number }}"
-          git pull origin "${{ github.ref }}" --autostash --rebase -Xours
-          git push origin "${{ github.ref }}"
-          git log --name-only
-          git status
-          
-      - name: Upload
-        uses: svenstaro/upload-release-action@v4
+          git add epg.xml
+          git commit -m "New EPG data from job ${{ github.run_number }}" || echo "No changes to commit"
+          git pull --rebase origin "${{ github.ref_name }}"
+          git push origin "${{ github.ref_name }}"
+
+      - name: Upload release asset
+        uses: svenstaro/upload-release-action@v2
         with:
           repo_token: ${{ secrets.GITHUB_TOKEN }}
           file: "./epg.xml"
           asset_name: "epg.xml"
-          tag: 'epg'
+          tag: "epg"
           overwrite: true
-      
