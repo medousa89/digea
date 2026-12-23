@@ -80,7 +80,9 @@ jobs:
           tv_sort --by-channel --duplicate-error --output new.xml epg.xml
           echo "<!-- time=$(TZ='Europe/Athens' date) -->" >> new.xml
           mv new.xml epg.xml
+          cp epg.xml epg1.xml
           xz -v epg.xml
+          mv epg1.xml epg.xml
 
       - name: Commit changes
         run: |
