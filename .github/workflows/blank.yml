@@ -41,6 +41,8 @@ jobs:
 
       - name: Generate combined XMLTV
         run: |
+          rm -rf epg.xml.xz
+          rm -rf epg.xml
           python epg.py --source all --days 7 --output epg.xml
 
       - name: Validate generated XML
