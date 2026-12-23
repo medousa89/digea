@@ -34,6 +34,8 @@ jobs:
 
       - name: Install dependencies
         run: |
+          sudo apt-get install xmltv-util
+          sudo apt-get install xz-utils
           python -m pip install --upgrade pip
           pip install -r requirements.txt
 
@@ -68,6 +70,13 @@ jobs:
 
           print(f"XML valid: {len(channels)} channels, {len(programmes)} programmes")
           PY
+          
+     - name: Validate generated XML
+       run: |
+          tv_sort --by-channel --duplicate-error --output new.xml epg.xml
+          echo "<!-- time=` TZ='Europe/Athens' date ` -->" >> new.xml
+          mv new.xml epg.xml
+          xz -v epg.xml
 
       - name: Commit changes
         run: |
@@ -82,7 +91,7 @@ jobs:
         uses: svenstaro/upload-release-action@v2
         with:
           repo_token: ${{ secrets.GITHUB_TOKEN }}
-          file: "./epg.xml"
-          asset_name: "epg.xml"
+          file: "./epg.xml.xz"
+          asset_name: "epg.xml.xz"
           tag: "epg"
           overwrite: true
