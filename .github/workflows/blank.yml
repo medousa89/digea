@@ -2,7 +2,7 @@
 name: Update combined EPG
 
 on:
-  push:
+  pull_request:
   schedule:
     # Every day at 04:00 UTC
     - cron: "25 4 * * *"
