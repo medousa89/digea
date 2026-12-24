@@ -2,11 +2,12 @@
 name: Update combined EPG
 
 on:
+  pull_request:
   schedule:
     # Every day at 04:00 UTC
-    - cron: "25 4 * * *"
-   workflow_dispatch:
-  pull_request:
+    - cron: "31 4 * * *"
+  workflow_dispatch:
+  
 
 permissions:
   contents: read 
