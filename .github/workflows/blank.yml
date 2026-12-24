@@ -4,7 +4,7 @@ name: Update combined EPG
 on:
   schedule:
     # Every day at 04:00 UTC
-    - cron: "0 4 * * *"
+    - cron: "7 4 * * *"
   workflow_dispatch:
 
 permissions:
