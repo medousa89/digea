@@ -399,7 +399,8 @@ def build_xml(
 ) -> tuple[ET.ElementTree, dict]:
     root = ET.Element("tv", {
         "generator-info-name": "DIGEA + MagentaTV XMLTV Generator",
-        "generator-info-url": "https://github.com/Shadow-GR-Official/magentatv-epg",
+        "generator-info-url": "https://github.com/",
+        "generated": datetime.now().strftime("%d/%m/%Y %H:%M:%S"),
     })
 
     channel_ids: set[str] = set()
