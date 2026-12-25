@@ -1,7 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
 <!DOCTYPE tv SYSTEM "xmltv.dtd">
 
-<tv generator-info-name="DIGEA + MagentaTV XMLTV Generator" generator-info-url="https://github.com/Shadow-GR-Official/magentatv-epg">
+<tv generator-info-name="DIGEA + MagentaTV XMLTV Generator" generator-info-url="https://github.com/" generated="25/12/2026 15:46:08">
   <channel id="4E">
     <display-name lang="el">4E</display-name>
     <icon src="https://www.digea.gr/sites/default/files/epg-logos/new/logo-4e.jpg" />
@@ -167488,4 +167488,4 @@
     <episode-num system="onscreen">27894293</episode-num>
   </programme>
 </tv>
-<!-- time=Fri Dec 25 12:27:59 EET 2026 -->
+<!-- time=Fri Dec 25 17:46:25 EET 2026 -->
