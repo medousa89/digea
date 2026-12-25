@@ -6,7 +6,8 @@ on:
   pull_request:
   schedule:
     # Every day at 09:50 UTC
-    - cron: "50 9 * * *"
+    - cron: "10 12 * * *"
+      timezone: 'Europe/Athens'
   workflow_dispatch:
   
 
