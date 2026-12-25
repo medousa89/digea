@@ -5,13 +5,13 @@ on:
   push:
   pull_request:
   schedule:
-    # Every day at 04:00 UTC
-    - cron: "50 6 * * *"
+    # Every day at 09:50 UTC
+    - cron: "50 9 * * *"
   workflow_dispatch:
   
 
 permissions:
-  contents: read 
+  contents: write 
 
 concurrency:
   group: update-epg
