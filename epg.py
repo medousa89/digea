@@ -6,7 +6,6 @@ The XMLTV output format and provider-specific parsing are kept compatible
 with the original repository implementation.
 """
 from __future__ import annotations
-
 import argparse
 import logging
 import os
@@ -24,7 +23,6 @@ from urllib.parse import urljoin
 from zoneinfo import ZoneInfo
 
 import requests
-
 BASE_URL = "https://www.digea.gr"
 API_CHANNELS = BASE_URL + "/el/api/epg/get-channels"
 API_EVENTS = BASE_URL + "/el/api/epg/get-events"
@@ -35,11 +33,9 @@ MAGENTA_API = MAGENTA_BASE_URL + "/api/channels/schedule"
 ATHENS = ZoneInfo("Europe/Athens")
 UTC = timezone.utc
 DEFAULT_OUTPUT = "epg.xml"
-
 # Four concurrent day requests per provider; both providers run concurrently.
 DAY_WORKERS = 4
 LOG = logging.getLogger("epg")
-
 
 def make_session(referer: str) -> requests.Session:
     session = requests.Session()
@@ -58,7 +54,6 @@ def make_session(referer: str) -> requests.Session:
     session.mount("http://", adapter)
     return session
 
-
 def extract_list(data: Any, *keys: str) -> list:
     if isinstance(data, list):
         return data
@@ -67,7 +62,6 @@ def extract_list(data: Any, *keys: str) -> list:
             if isinstance(data.get(key), list):
                 return data[key]
     raise ValueError("Unexpected API response structure")
-
 
 def request_json(
     session: requests.Session,
@@ -102,7 +96,6 @@ def request_json(
         f"Unable to retrieve JSON from {url}: {last_error}"
     ) from last_error
 
-
 def channel_name_to_latin(value: Any) -> str:
     greek = {
         "α": "a", "β": "v", "γ": "g", "δ": "d", "ε": "e",
@@ -117,7 +110,6 @@ def channel_name_to_latin(value: Any) -> str:
     text = re.sub(r"[^a-z0-9]+", ".", text).strip(".")
     return text.upper() or "CHANNEL"
 
-
 def build_channel_id_map(channels: list[dict]) -> dict[str, str]:
     mapping: dict[str, str] = {}
     used: set[str] = set()
@@ -129,7 +121,6 @@ def build_channel_id_map(channels: list[dict]) -> dict[str, str]:
         mapping[original] = latin
         used.add(latin)
     return mapping
-
 
 def parse_datetime(value: Any, *, naive_tz=ATHENS) -> datetime:
     if isinstance(value, datetime):
@@ -143,10 +134,8 @@ def parse_datetime(value: Any, *, naive_tz=ATHENS) -> datetime:
         dt = dt.replace(tzinfo=naive_tz)
     return dt.astimezone(ATHENS)
 
-
 def xmltv_time(value: Any, *, naive_tz=ATHENS) -> str:
     return parse_datetime(value, naive_tz=naive_tz).strftime("%Y%m%d%H%M%S %z")
-
 
 def _fetch_digea_day(offset: int, today) -> list[dict]:
     day = today + timedelta(days=offset)
@@ -165,7 +154,6 @@ def _fetch_digea_day(offset: int, today) -> list[dict]:
     finally:
         session.close()
 
-
 def fetch_digea(days: int) -> tuple[list[dict], list[dict]]:
     # Fetch channel metadata once.
     session = make_session(BASE_URL + "/")
@@ -173,7 +161,6 @@ def fetch_digea(days: int) -> tuple[list[dict], list[dict]]:
         channel_data = request_json(session, "GET", API_CHANNELS)
     finally:
         session.close()
-
     channels = extract_list(channel_data, "data", "channels", "results")
     unique: dict[str, dict] = {}
     for channel in channels:
@@ -183,14 +170,12 @@ def fetch_digea(days: int) -> tuple[list[dict], list[dict]]:
 
     if not channels:
         raise RuntimeError("DIGEA returned no channels")
-
     today = datetime.now(ATHENS).date()
     with ThreadPoolExecutor(max_workers=min(DAY_WORKERS, days)) as pool:
         daily_events = list(pool.map(
             lambda offset: _fetch_digea_day(offset, today),
             range(days),
         ))
-
     all_events: dict[tuple[str, str], dict] = {}
     for events in daily_events:
         for index, event in enumerate(events):
@@ -207,7 +192,6 @@ def fetch_digea(days: int) -> tuple[list[dict], list[dict]]:
                 str(event_id if event_id is not None else fallback),
             )
             all_events[key] = event
-
     return channels, list(all_events.values())
 
 
@@ -220,7 +204,6 @@ def _fetch_magenta_day(offset: int, utc_today) -> list[dict]:
         "from": int(start.timestamp()),
         "to": int(end.timestamp()),
     }
-
     session = make_session(MAGENTA_BASE_URL + "/")
     try:
         data = request_json(
@@ -233,14 +216,12 @@ def _fetch_magenta_day(offset: int, utc_today) -> list[dict]:
         )
     finally:
         session.close()
-
     stripes = data.get("stripes") if isinstance(data, dict) else None
     raw_channels = stripes.get("channels") if isinstance(stripes, dict) else None
     if not isinstance(raw_channels, list):
         raise ValueError(
             f"MagentaTV response has no stripes.channels list for {day}"
         )
-
     programme_count = sum(
         len(ch.get("items") or [])
         for ch in raw_channels
@@ -251,7 +232,6 @@ def _fetch_magenta_day(offset: int, utc_today) -> list[dict]:
         day.isoformat(), len(raw_channels), programme_count,
     )
     return raw_channels
-
 
 def fetch_magenta(days: int) -> list[dict]:
     # Preserve the original warm-up request, but do not share its session
@@ -264,14 +244,12 @@ def fetch_magenta(days: int) -> list[dict]:
             LOG.warning("Magenta warm-up failed (continuing): %s", exc)
     finally:
         warmup.close()
-
     utc_today = datetime.now(UTC).date()
     with ThreadPoolExecutor(max_workers=min(DAY_WORKERS, days)) as pool:
         daily_channels = list(pool.map(
             lambda offset: _fetch_magenta_day(offset, utc_today),
             range(days),
         ))
-
     channels_by_id: dict[str, dict] = {}
     for raw_channels in daily_channels:
         for channel in raw_channels:
@@ -285,7 +263,6 @@ def fetch_magenta(days: int) -> list[dict]:
             guid = str(channel["guid"]).strip()
             if not guid:
                 continue
-
             name = channel.get("title") or channel.get("callSign") or guid
             logos = channel.get("logos") or {}
             logo = logos.get("square") or logos.get("wide") or ""
@@ -297,13 +274,11 @@ def fetch_magenta(days: int) -> list[dict]:
                     "logo": logo,
                     "items": {},
                 }
-
             target = channels_by_id[guid]
             if not target["name"]:
                 target["name"] = name
             if not target["logo"]:
                 target["logo"] = logo
-
             for program in channel.get("items") or []:
                 if not isinstance(program, dict):
                     continue
@@ -322,7 +297,6 @@ def fetch_magenta(days: int) -> list[dict]:
                     "description": program.get("description"),
                     "genres": program.get("genres"),
                 }
-
     result = []
     for channel in channels_by_id.values():
         channel["items"] = sorted(
@@ -334,7 +308,6 @@ def fetch_magenta(days: int) -> list[dict]:
     result.sort(key=lambda channel: channel.get("name") or "")
     return result
 
-
 def add_digea_channel(root: ET.Element, channel: dict, xml_id: str) -> None:
     node = ET.SubElement(root, "channel", {"id": xml_id})
     ET.SubElement(node, "display-name", {"lang": "el"}).text = channel.get("name", xml_id)
@@ -342,13 +315,11 @@ def add_digea_channel(root: ET.Element, channel: dict, xml_id: str) -> None:
     if logo:
         ET.SubElement(node, "icon", {"src": urljoin(BASE_URL + "/", logo)})
 
-
 def add_magenta_channel(root: ET.Element, channel: dict, xml_id: str) -> None:
     node = ET.SubElement(root, "channel", {"id": xml_id})
     ET.SubElement(node, "display-name", {"lang": "el"}).text = channel.get("name") or channel["id"]
     if channel.get("logo"):
         ET.SubElement(node, "icon", {"src": channel["logo"]})
-
 
 def add_digea_programme(root: ET.Element, event: dict, xml_id: str) -> None:
     node = ET.SubElement(root, "programme", {
@@ -366,7 +337,6 @@ def add_digea_programme(root: ET.Element, event: dict, xml_id: str) -> None:
         rating = ET.SubElement(node, "rating", {"system": "DIGEA"})
         ET.SubElement(rating, "value").text = str(parental)
 
-
 def add_magenta_programme(root: ET.Element, program: dict, xml_id: str) -> None:
     start_dt = datetime.fromisoformat(str(program["startTime"]).replace("Z", "+00:00"))
     stop_dt = datetime.fromisoformat(str(program["endTime"]).replace("Z", "+00:00"))
@@ -374,7 +344,6 @@ def add_magenta_programme(root: ET.Element, program: dict, xml_id: str) -> None:
         raise ValueError("Magenta timestamp has no timezone offset; refusing to guess")
     if stop_dt <= start_dt:
         raise ValueError("programme stop must be after start")
-
     node = ET.SubElement(root, "programme", {
         "channel": xml_id,
         "start": xmltv_time(start_dt),
@@ -383,14 +352,12 @@ def add_magenta_programme(root: ET.Element, program: dict, xml_id: str) -> None:
     ET.SubElement(node, "title", {"lang": "el"}).text = program.get("title") or "No title"
     if program.get("description"):
         ET.SubElement(node, "desc", {"lang": "el"}).text = program["description"]
-
     genres = program.get("genres") or []
     if isinstance(genres, str):
         genres = [genres]
     if isinstance(genres, list):
         for genre in dict.fromkeys(g for g in genres if g):
             ET.SubElement(node, "category", {"lang": "el"}).text = str(genre)
-
 
 def build_xml(
     source: str,
@@ -402,7 +369,6 @@ def build_xml(
         "generator-info-url": "https://github.com/",
         "generated": datetime.now(ZoneInfo("Europe/Athens")).strftime("%d/%m/%Y %H:%M:%S"),
     })
-
     channel_ids: set[str] = set()
     channel_count = programme_count = skipped = 0
     digea_map: dict[str, str] = {}
@@ -410,7 +376,6 @@ def build_xml(
     if source in ("digea", "all") and digea is not None:
         channels, events = digea
         digea_map = build_channel_id_map(channels)
-
         for channel in channels:
             xml_id = digea_map[str(channel["id"])]
             if xml_id in channel_ids:
@@ -418,7 +383,6 @@ def build_xml(
             channel_ids.add(xml_id)
             add_digea_channel(root, channel, xml_id)
             channel_count += 1
-
         valid = set(digea_map)
         for event in events:
             source_id = str(event.get("channel_id"))
@@ -431,7 +395,6 @@ def build_xml(
                 continue
             add_digea_programme(root, event, digea_map[source_id])
             programme_count += 1
-
     if source in ("magenta", "all") and magenta is not None:
         magenta_name_counts: dict[str, int] = defaultdict(int)
 
@@ -443,7 +406,6 @@ def build_xml(
             display_name = str(channel.get("name") or source_id).strip()
             base_name = channel_name_to_latin(display_name)
             magenta_name_counts[base_name] += 1
-
             if magenta_name_counts[base_name] == 1:
                 xml_id = base_name + ".magenta"
             else:
@@ -451,13 +413,11 @@ def build_xml(
                     r"[^A-Za-z0-9._-]+", ".", source_id
                 ).strip(".")
                 xml_id = f"{base_name}_{safe_source_id}.magenta"
-
             if xml_id in channel_ids:
                 raise ValueError(f"Duplicate MagentaTV XML channel ID: {xml_id}")
             channel_ids.add(xml_id)
             add_magenta_channel(root, channel, xml_id)
             channel_count += 1
-
             for program in channel.get("items") or []:
                 if not program.get("startTime") or not program.get("endTime"):
                     skipped += 1
@@ -471,7 +431,6 @@ def build_xml(
                         source_id, exc,
                     )
                     skipped += 1
-
     # One final chronological sort for XMLTV programmes.
     channel_nodes = [node for node in root if node.tag == "channel"]
     programme_nodes = [node for node in root if node.tag == "programme"]
@@ -482,7 +441,6 @@ def build_xml(
         )
     )
     root[:] = channel_nodes + programme_nodes
-
     ids = [node.attrib["id"] for node in channel_nodes]
     if len(ids) != len(set(ids)):
         raise AssertionError("Duplicate XMLTV channel IDs detected")
@@ -497,7 +455,6 @@ def build_xml(
         raise AssertionError(
             f"Programmes reference missing channels: {dangling[:5]}"
         )
-
     return ET.ElementTree(root), {
         "channels": channel_count,
         "programmes": programme_count,
@@ -506,6 +463,13 @@ def build_xml(
         "digea_id_map": digea_map,
     }
 
+def write_channel_ids(ids: list[str]) -> None:
+    """Write one XMLTV channel ID per line beside this Python script."""
+    output = Path(__file__).resolve().parent / "channel_ids.txt"
+    with output.open("w", encoding="utf-8", newline="\n") as handle:
+        for channel_id in ids:
+            handle.write(f"{channel_id}\n")
+    LOG.info("Channel IDs saved: %s", output)
 
 def write_xml_atomic(tree: ET.ElementTree, output: str) -> None:
     path = Path(output).expanduser().resolve()
@@ -527,7 +491,6 @@ def write_xml_atomic(tree: ET.ElementTree, output: str) -> None:
             pass
         raise
 
-
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description="Generate a combined DIGEA + MagentaTV XMLTV EPG"
@@ -546,14 +509,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         parser.error("--days must be between 1 and 14")
     return args
 
-
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
     logging.basicConfig(
         level=logging.DEBUG if args.verbose else logging.INFO,
         format="%(asctime)s %(levelname)s %(message)s",
     )
-
     try:
         # Run the two providers concurrently as well as their daily requests.
         with ThreadPoolExecutor(max_workers=2) as pool:
@@ -565,14 +526,13 @@ def main(argv: list[str] | None = None) -> int:
                 pool.submit(fetch_magenta, args.days)
                 if args.source in ("magenta", "all") else None
             )
-
             digea_data = digea_future.result() if digea_future else None
             magenta_data = magenta_future.result() if magenta_future else None
 
         tree, stats = build_xml(args.source, digea_data, magenta_data)
         ET.indent(tree, space="  ")
         write_xml_atomic(tree, args.output)
-
+        write_channel_ids(stats["channel_ids"])
         LOG.info(
             "SUCCESS: source=%s days=%s channels=%s programmes=%s "
             "skipped=%s output=%s",
