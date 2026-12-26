@@ -259,13 +259,13 @@ sky.news.cyta
 euronews.elliniko.cyta
 euronews.eng.cyta
 bloomberg.cyta
-bloomberg.tv..cyta
+bloomberg.tv.cyta
 bloomberg.original.cyta
 deutsche.welle.cyta
 cgtn.cyta
-france.24.french..cyta
+france.24.french.cyta
 tv.5.monde.cyta
-euronews.russ.an..cyta
+euronews.russ.an.cyta
 current.time.hd.cyta
 al.jazeera.cyta
 cctv.4e.cyta
