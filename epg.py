@@ -627,7 +627,7 @@ def cyta_channel_slug(name, fallback_id):
     normalized = unicodedata.normalize("NFKD", str(name).strip().lower())
     normalized = "".join(ch for ch in normalized if not unicodedata.combining(ch))
     transliterated = "".join(greek.get(ch, ch) for ch in normalized)
-    slug = re.sub(r"[^a-z0-9]+", ".", transliterated).strip("-")
+    slug = re.sub(r"[^a-z0-9]+", ".", transliterated).strip(".")
     return (slug or f"channel-{fallback_id}") + ".cyta"
 
 
@@ -736,11 +736,10 @@ def cyta_convert(epg, channels, categories, output):
         info = channel_map.get(cid, {})
         xml_channel_id = xml_ids[cid]
         ch = ET.SubElement(root, "channel", {"id": xml_channel_id})
+        # Keep only the channel name as display-name; omit the LCN/number.
         cyta_add_text(ch, "display-name", info.get("name") or f"Cyta channel {cid}")
-        if info.get("number"):
-            cyta_add_text(ch, "display-name", info["number"])
-        for category in info.get("categories", []):
-            cyta_add_text(ch, "category", category)
+        # XMLTV does not allow <category> inside <channel>; omit Cyta
+        # channel categories to keep the generated document schema-compatible.
 
     count = 0
     for block in epg["channelEpgs"]:
