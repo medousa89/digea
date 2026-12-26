@@ -400,7 +400,7 @@ def build_xml(
     root = ET.Element("tv", {
         "generator-info-name": "DIGEA + MagentaTV XMLTV Generator",
         "generator-info-url": "https://github.com/",
-        "generated": datetime.now().strftime("%d/%m/%Y %H:%M:%S"),
+        "generated": datetime.now(ZoneInfo("Europe/Athens")).strftime("%d/%m/%Y %H:%M:%S"),
     })
 
     channel_ids: set[str] = set()
