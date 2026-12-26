@@ -365,7 +365,7 @@ def build_xml(
     magenta: list[dict] | None,
 ) -> tuple[ET.ElementTree, dict]:
     root = ET.Element("tv", {
-        "generator-info-name": "DIGEA + MagentaTV XMLTV Generator",
+        "generator-info-name": "DIGEA + MagentaTV + Cyta XMLTV Generator",
         "generator-info-url": "https://github.com/",
         "generated": datetime.now(ZoneInfo("Europe/Athens")).strftime("%d/%m/%Y %H:%M:%S"),
     })
@@ -491,22 +491,322 @@ def write_xml_atomic(tree: ET.ElementTree, output: str) -> None:
             pass
         raise
 
+
+
+# --- Cyta provider implementation (integrated from the supplied Cyta script) ---
+import argparse
+import json
+import os
+import re
+import unicodedata
+import sys
+import time
+import urllib.parse
+import urllib.request
+import urllib.error
+import xml.etree.ElementTree as ET
+from datetime import datetime, date, time as dtime, timedelta, timezone
+from zoneinfo import ZoneInfo
+
+cyta_base = "https://epg.cyta.com.cy/api/mediacatalog"
+cyta_tz = ZoneInfo("Europe/Athens")
+cyta_language = "1"
+cyta_default_channel_chunk = 20
+
+
+def cyta_request_json(endpoint, params, timeout=30):
+    url = f"{cyta_base}/{endpoint}?{urllib.parse.urlencode(params, doseq=True)}"
+    headers = {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131.0 Safari/537.36",
+        "Accept": "application/json, text/plain, */*",
+        "Accept-Language": "el-GR,el;q=0.9,en-US;q=0.8,en;q=0.7",
+        "Referer": "https://epg.cyta.com.cy/tv-guide/el",
+    }
+    # Προαιρετικά: ο χρήστης μπορεί να ορίσει δικό του cookie στο περιβάλλον,
+    # χωρίς να αποθηκεύεται μέσα στο script.
+    cookie = os.environ.get("CYTA_COOKIE")
+    if cookie:
+        headers["Cookie"] = cookie
+    req = urllib.request.Request(url, headers=headers)
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as response:
+            raw = response.read()
+            charset = response.headers.get_content_charset() or "utf-8"
+            return json.loads(raw.decode(charset))
+    except urllib.error.HTTPError as exc:
+        detail = exc.read(500).decode("utf-8", "replace")
+        raise RuntimeError(f"Η Cyta επέστρεψε HTTP {exc.code} για {endpoint}: {detail}") from exc
+    except urllib.error.URLError as exc:
+        raise RuntimeError(f"Αδυναμία σύνδεσης με τη Cyta ({endpoint}): {exc.reason}") from exc
+    except json.JSONDecodeError as exc:
+        raise RuntimeError(f"Η απάντηση του endpoint {endpoint} δεν είναι έγκυρο JSON.") from exc
+
+
+def cyta_unwrap_list(data, preferred_keys=()):
+    if isinstance(data, list):
+        return data
+    if isinstance(data, dict):
+        for key in preferred_keys:
+            value = data.get(key)
+            if isinstance(value, list):
+                return value
+        for value in data.values():
+            if isinstance(value, list) and (not value or isinstance(value[0], dict)):
+                return value
+    raise ValueError("Μη αναμενόμενη μορφή JSON από το API της Cyta.")
+
+
+def cyta_walk_dicts(obj):
+    if isinstance(obj, dict):
+        yield obj
+        for value in obj.values():
+            yield from cyta_walk_dicts(value)
+    elif isinstance(obj, list):
+        for value in obj:
+            yield from cyta_walk_dicts(value)
+
+
+def cyta_first_value(d, keys):
+    for key in keys:
+        value = d.get(key)
+        if value is not None and value != "":
+            return value
+    return None
+
+
+def cyta_build_category_map(categories_json):
+    result = {}
+    for d in cyta_walk_dicts(categories_json or []):
+        cid = cyta_first_value(d, ("id", "ID", "categoryId", "categoryID", "code"))
+        name = cyta_first_value(d, ("name", "title", "categoryName", "description"))
+        if cid is not None and name:
+            result[str(cid)] = str(name)
+    return result
+
+
+def cyta_build_channel_map(channels_json, category_map):
+    result = {}
+    for d in cyta_walk_dicts(channels_json or []):
+        cid = cyta_first_value(d, ("channelId", "channelID", "id"))
+        name = cyta_first_value(d, ("name", "channelName", "title", "displayName"))
+        if cid is None or not name:
+            continue
+        number = cyta_first_value(d, ("number", "channelNumber", "lcn", "position"))
+        raw_cats = cyta_first_value(d, ("categories", "categoryIds", "subjectIds", "categoryId", "category"))
+        category_names = []
+        if isinstance(raw_cats, list):
+            for item in raw_cats:
+                if isinstance(item, dict):
+                    cat_id = cyta_first_value(item, ("id", "ID", "categoryId", "code"))
+                    cat_name = cyta_first_value(item, ("name", "title", "categoryName"))
+                    label = cat_name or (category_map.get(str(cat_id)) if cat_id is not None else None)
+                    if label:
+                        category_names.append(str(label))
+                else:
+                    category_names.append(category_map.get(str(item), str(item)))
+        elif raw_cats is not None:
+            category_names.append(category_map.get(str(raw_cats), str(raw_cats)))
+        result[str(cid)] = {
+            "name": str(name),
+            "number": str(number) if number is not None else None,
+            "categories": list(dict.fromkeys(category_names)),
+        }
+    return result
+
+
+
+def cyta_channel_slug(name, fallback_id):
+    """Μετατρέπει το όνομα καναλιού σε λατινικό, ασφαλές XMLTV ID."""
+    greek = {
+        "α": "a", "β": "v", "γ": "g", "δ": "d", "ε": "e",
+        "ζ": "z", "η": "i", "θ": "th", "ι": "i", "κ": "k",
+        "λ": "l", "μ": "m", "ν": "n", "ξ": "x", "ο": "o",
+        "π": "p", "ρ": "r", "σ": "s", "ς": "s", "τ": "t",
+        "υ": "y", "φ": "f", "χ": "ch", "ψ": "ps", "ω": "o",
+    }
+    normalized = unicodedata.normalize("NFKD", str(name).strip().lower())
+    normalized = "".join(ch for ch in normalized if not unicodedata.combining(ch))
+    transliterated = "".join(greek.get(ch, ch) for ch in normalized)
+    slug = re.sub(r"[^a-z0-9]+", ".", transliterated).strip("-")
+    return (slug or f"channel-{fallback_id}") + ".cyta"
+
+
+def cyta_xmltv_time(milliseconds):
+    dt = datetime.fromtimestamp(int(milliseconds) / 1000, tz=cyta_tz)
+    return dt.strftime("%Y%m%d%H%M%S %z")
+
+
+def cyta_add_text(parent, tag, value):
+    child = ET.SubElement(parent, tag)
+    child.text = str(value)
+    return child
+
+
+def cyta_fetch_all(days, language, chunk_size):
+    print("Λήψη λίστας καναλιών...")
+    channels_raw = cyta_request_json("fetchChannels", {"language": language})
+    channels = cyta_unwrap_list(channels_raw, ("channels", "channelList", "data"))
+    if not channels:
+        raise RuntimeError("Η Cyta δεν επέστρεψε κανάλια.")
+
+    print("Λήψη κατηγοριών...")
+    categories_raw = cyta_request_json("fetchChannelCategories", {"language": language})
+    categories = cyta_unwrap_list(categories_raw, ("categories", "channelCategories", "data"))
+
+    channel_ids = []
+    for item in channels:
+        if isinstance(item, dict):
+            cid = cyta_first_value(item, ("id", "channelId", "channelID"))
+            if cid is not None:
+                channel_ids.append(str(cid))
+    channel_ids = list(dict.fromkeys(channel_ids))
+    if not channel_ids:
+        raise RuntimeError("Δεν βρέθηκαν channel IDs στη λίστα καναλιών.")
+
+    merged = {}
+    today = datetime.now(cyta_tz).date()
+    print(f"Λήψη προγράμματος για {len(channel_ids)} κανάλια, {days} ημέρες...")
+    for day_offset in range(days):
+        local_day = today + timedelta(days=day_offset)
+        start_local = datetime.combine(local_day, dtime.min, tzinfo=cyta_tz)
+        end_local = datetime.combine(local_day + timedelta(days=1), dtime.min, tzinfo=cyta_tz) - timedelta(milliseconds=1)
+        start_ms = int(start_local.astimezone(timezone.utc).timestamp() * 1000)
+        end_ms = int(end_local.astimezone(timezone.utc).timestamp() * 1000)
+
+        for pos in range(0, len(channel_ids), chunk_size):
+            batch = channel_ids[pos:pos + chunk_size]
+            epg_raw = cyta_request_json("fetchEpg", {
+                "startTimeEpoch": start_ms,
+                "endTimeEpoch": end_ms,
+                "language": language,
+                "channelIds": ",".join(batch),
+            })
+            if not isinstance(epg_raw, dict) or not isinstance(epg_raw.get("channelEpgs"), list):
+                raise RuntimeError("Το fetchEpg επέστρεψε μη αναμενόμενη δομή JSON.")
+            for block in epg_raw["channelEpgs"]:
+                cid = str(block.get("channelId", ""))
+                if not cid:
+                    continue
+                target = merged.setdefault(cid, {"channelId": cid, "epgPlayables": []})
+                target["epgPlayables"].extend(block.get("epgPlayables", []))
+            time.sleep(0.15)
+
+    # Αφαίρεση διπλότυπων εκπομπών (αν υπάρχουν επικαλύψεις στα ημερήσια αιτήματα).
+    for block in merged.values():
+        unique = {}
+        for item in block["epgPlayables"]:
+            key = (str(item.get("id", "")), str(item.get("startTime", "")), str(item.get("endTime", "")))
+            unique[key] = item
+        block["epgPlayables"] = list(unique.values())
+
+    return {"channelEpgs": list(merged.values())}, channels, categories
+
+
+def cyta_convert(epg, channels, categories, output):
+    cat_map = cyta_build_category_map(categories)
+    # Τα ονόματα όλων των καναλιών προέρχονται από την αρχική γλώσσα
+    # που έχει οριστεί στο --language (προεπιλογή: 1).
+    channel_map = cyta_build_channel_map(channels, cat_map)
+    root = ET.Element("tv", {
+        "generator-info-name": "cyta_epg.py",
+        "generator-info-url": "https://www.cyta.com.cy/",
+    })
+
+    # Αντιστοίχιση του αρχικού API channel ID σε ID από το όνομα του καναλιού.
+    # Αν δύο ονόματα παράγουν ίδιο slug, προστίθεται το αρχικό ID για μοναδικότητα.
+    xml_ids = {}
+    used_xml_ids = set()
+    for block in epg["channelEpgs"]:
+        original_id = str(block.get("channelId", "")).strip()
+        if not original_id or original_id in xml_ids:
+            continue
+        channel_name = channel_map.get(original_id, {}).get("name") or f"Cyta channel {original_id}"
+        candidate = cyta_channel_slug(channel_name, original_id)
+        if candidate in used_xml_ids:
+            candidate = f"{candidate[:-5]}-{original_id}.cyta"
+        xml_ids[original_id] = candidate
+        used_xml_ids.add(candidate)
+
+    seen_ids = set()
+    for block in epg["channelEpgs"]:
+        cid = str(block.get("channelId", "")).strip()
+        if not cid or cid in seen_ids:
+            continue
+        seen_ids.add(cid)
+        info = channel_map.get(cid, {})
+        xml_channel_id = xml_ids[cid]
+        ch = ET.SubElement(root, "channel", {"id": xml_channel_id})
+        cyta_add_text(ch, "display-name", info.get("name") or f"Cyta channel {cid}")
+        if info.get("number"):
+            cyta_add_text(ch, "display-name", info["number"])
+        for category in info.get("categories", []):
+            cyta_add_text(ch, "category", category)
+
+    count = 0
+    for block in epg["channelEpgs"]:
+        cid = str(block.get("channelId", "")).strip()
+        if not cid:
+            continue
+        for item in block.get("epgPlayables", []):
+            title = item.get("name")
+            start, stop = item.get("startTime"), item.get("endTime")
+            if not title or start is None or stop is None:
+                continue
+            programme = ET.SubElement(root, "programme", {
+                "start": cyta_xmltv_time(start),
+                "stop": cyta_xmltv_time(stop),
+                "channel": xml_ids[cid],
+            })
+            cyta_add_text(programme, "title", title)
+            rating = item.get("rating")
+            if rating:
+                rating_el = ET.SubElement(programme, "rating", {"system": "Cyta"})
+                cyta_add_text(rating_el, "value", rating)
+            count += 1
+
+    ET.indent(root, space="  ")
+    ET.ElementTree(root).write(output, encoding="utf-8", xml_declaration=True)
+    return len(seen_ids), count
+
+
+def main():
+    parser = argparse.ArgumentParser(description="Αυτόματο Cyta EPG -> XMLTV (Europe/Athens)")
+    parser.add_argument("--days", type=int, default=7, help="Πόσες ημέρες προγράμματος (προεπιλογή: 7)")
+    parser.add_argument("--language", default=cyta_language, help="Κωδικός γλώσσας API για το EPG (προεπιλογή: 1)")
+    parser.add_argument("--chunk-size", type=int, default=cyta_default_channel_chunk, help="Κανάλια ανά αίτημα EPG")
+    parser.add_argument("-o", "--output", default="epg.xml", help="Αρχείο XMLTV εξόδου")
+    args = parser.parse_args()
+    if args.days < 1 or args.days > 14:
+        parser.error("--days πρέπει να είναι από 1 έως 14.")
+    if args.chunk_size < 1 or args.chunk_size > 100:
+        parser.error("--chunk-size πρέπει να είναι από 1 έως 100.")
+
+    epg, channels, categories = cyta_fetch_all(args.days, args.language, args.chunk_size)
+    channel_count, programme_count = cyta_convert(epg, channels, categories, args.output)
+    print(f"Ολοκληρώθηκε: {programme_count} εκπομπές σε {channel_count} κανάλια -> {args.output}")
+
+
+
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="Generate a combined DIGEA + MagentaTV XMLTV EPG"
+        description="Generate a combined DIGEA + MagentaTV + Cyta XMLTV EPG"
     )
     parser.add_argument(
-        "--source", choices=("digea", "magenta", "all"), default="all"
+        "--source", choices=("digea", "magenta", "cyta", "all"), default="all"
     )
     parser.add_argument(
         "--days", type=int, default=7,
         help="Number of days (1-14; default: 7)",
     )
     parser.add_argument("--output", default=DEFAULT_OUTPUT)
+    parser.add_argument("--cyta-language", default="1", help="Cyta API language code")
+    parser.add_argument("--cyta-chunk-size", type=int, default=20, help="Cyta channels per EPG request")
     parser.add_argument("--verbose", action="store_true")
     args = parser.parse_args(argv)
     if not 1 <= args.days <= 14:
         parser.error("--days must be between 1 and 14")
+    if not 1 <= args.cyta_chunk_size <= 100:
+        parser.error("--cyta-chunk-size must be between 1 and 100")
     return args
 
 def main(argv: list[str] | None = None) -> int:
@@ -516,8 +816,8 @@ def main(argv: list[str] | None = None) -> int:
         format="%(asctime)s %(levelname)s %(message)s",
     )
     try:
-        # Run the two providers concurrently as well as their daily requests.
-        with ThreadPoolExecutor(max_workers=2) as pool:
+        # Fetch all selected providers concurrently.
+        with ThreadPoolExecutor(max_workers=3) as pool:
             digea_future = (
                 pool.submit(fetch_digea, args.days)
                 if args.source in ("digea", "all") else None
@@ -526,10 +826,58 @@ def main(argv: list[str] | None = None) -> int:
                 pool.submit(fetch_magenta, args.days)
                 if args.source in ("magenta", "all") else None
             )
+            cyta_future = (
+                pool.submit(
+                    cyta_fetch_all, args.days, args.cyta_language,
+                    args.cyta_chunk_size
+                ) if args.source in ("cyta", "all") else None
+            )
             digea_data = digea_future.result() if digea_future else None
             magenta_data = magenta_future.result() if magenta_future else None
+            cyta_data = cyta_future.result() if cyta_future else None
 
-        tree, stats = build_xml(args.source, digea_data, magenta_data)
+        # Build the DIGEA/MagentaTV part using the original implementation.
+        base_source = args.source if args.source in ("digea", "magenta", "all") else "digea"
+        tree, stats = build_xml(base_source, digea_data, magenta_data)
+
+        # Convert Cyta through its original XMLTV converter, then merge its nodes.
+        if cyta_data is not None:
+            cyta_epg, cyta_channels, cyta_categories = cyta_data
+            with tempfile.TemporaryDirectory() as temp_dir:
+                cyta_path = Path(temp_dir) / "cyta.xml"
+                cyta_channel_count, cyta_programme_count = cyta_convert(
+                    cyta_epg, cyta_channels, cyta_categories, str(cyta_path)
+                )
+                cyta_root = ET.parse(cyta_path).getroot()
+                root = tree.getroot()
+                current_ids = {
+                    node.attrib["id"] for node in root.findall("channel")
+                    if "id" in node.attrib
+                }
+                incoming_ids = {
+                    node.attrib["id"] for node in cyta_root.findall("channel")
+                    if "id" in node.attrib
+                }
+                collisions = current_ids.intersection(incoming_ids)
+                if collisions:
+                    raise ValueError(
+                        "Duplicate XMLTV channel IDs across providers: "
+                        + ", ".join(sorted(collisions))
+                    )
+                for node in list(cyta_root):
+                    if node.tag in ("channel", "programme"):
+                        root.append(node)
+
+            channels = [node for node in tree.getroot() if node.tag == "channel"]
+            programmes = [node for node in tree.getroot() if node.tag == "programme"]
+            programmes.sort(key=lambda node: (
+                node.attrib.get("start", ""), node.attrib.get("channel", "")
+            ))
+            tree.getroot()[:] = channels + programmes
+            stats["channels"] += cyta_channel_count
+            stats["programmes"] += cyta_programme_count
+            stats["channel_ids"] = [node.attrib["id"] for node in channels]
+
         ET.indent(tree, space="  ")
         write_xml_atomic(tree, args.output)
         write_channel_ids(stats["channel_ids"])
