@@ -367,7 +367,7 @@ def build_xml(
     root = ET.Element("tv", {
         "generator-info-name": "DIGEA + MagentaTV + Cyta XMLTV Generator",
         "generator-info-url": "https://github.com/",
-        "generattor-info-time": datetime.now(ZoneInfo("Europe/Athens")).strftime("%d/%m/%Y %H:%M:%S"),
+        "generator-info-time": datetime.now(ZoneInfo("Europe/Athens")).strftime("%d/%m/%Y %H:%M:%S"),
     })
     channel_ids: set[str] = set()
     channel_count = programme_count = skipped = 0
@@ -627,7 +627,7 @@ def cyta_channel_slug(name, fallback_id):
     normalized = unicodedata.normalize("NFKD", str(name).strip().lower())
     normalized = "".join(ch for ch in normalized if not unicodedata.combining(ch))
     transliterated = "".join(greek.get(ch, ch) for ch in normalized)
-    slug = re.sub(r"[^a-z0-9]+", "-", transliterated).strip("-")
+    slug = re.sub(r"[^a-z0-9]+", ".", transliterated).strip("-")
     return (slug or f"channel-{fallback_id}") + ".cyta"
 
 
