@@ -367,6 +367,7 @@ def build_xml(
     root = ET.Element("tv", {
         "generator-info-name": "DIGEA + MagentaTV + Cyta XMLTV Generator",
         "generator-info-url": "https://github.com/",
+        "generattor-info-time": datetime.now(ZoneInfo("Europe/Athens")).strftime("%d/%m/%Y %H:%M:%S"),
     })
     channel_ids: set[str] = set()
     channel_count = programme_count = skipped = 0
