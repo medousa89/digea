@@ -1,7 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
 <!DOCTYPE tv SYSTEM "xmltv.dtd">
 
-<tv generator-info-name="DIGEA + MagentaTV + Cyta XMLTV Generator" generator-info-url="https://github.com/">
+<tv generator-info-name="DIGEA + MagentaTV + Cyta XMLTV Generator" generator-info-url="https://github.com/" generattor-info-time="26/12/2026 14:41:48">
   <channel id="4E">
     <display-name lang="el">4E</display-name>
     <icon src="https://www.digea.gr/sites/default/files/epg-logos/new/logo-4e.jpg" />
@@ -299905,4 +299905,4 @@
     </rating>
   </programme>
 </tv>
-<!-- time=Sat Dec 26 14:32:25 EET 2026 -->
+<!-- time=Sat Dec 26 14:42:10 EET 2026 -->
