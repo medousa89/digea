@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""Combined DIGEA + MagentaTV XMLTV generator.
+"""Combined DIGEA + MagentaTV + Cyta XMLTV generator.
 
-Parallel fetching is used for daily schedules and for both providers.
+Parallel fetching is used for daily schedules and for all selected providers.
 The XMLTV output format and provider-specific parsing are kept compatible
 with the original repository implementation.
 """
@@ -75,26 +75,32 @@ def request_json(
 ) -> Any:
     last_error = None
     for attempt in range(1, retries + 1):
+        response = None
         try:
             response = session.request(
                 method, url, params=params, data=data, timeout=(15, 45)
             )
             response.raise_for_status()
             if not response.text.strip():
-                raise ValueError(f"Empty response from {url}")
+                raise ValueError("Empty response")
             return response.json()
         except (requests.RequestException, ValueError) as exc:
             last_error = exc
+            status = response.status_code if response is not None else "-"
+            content_type = (
+                response.headers.get("Content-Type", "-")
+                if response is not None else "-"
+            )
+            LOG.warning(
+                "%s %s attempt %s/%s: HTTP=%s content-type=%s error=%s",
+                method, url, attempt, retries, status, content_type, exc,
+            )
             if attempt < retries:
                 wait = delay * attempt
-                LOG.warning(
-                    "Request failed (%s/%s): %s; retrying in %ss",
-                    attempt, retries, exc, wait,
-                )
+                LOG.info("Retrying %s in %ss", url, wait)
                 time.sleep(wait)
-    raise RuntimeError(
-        f"Unable to retrieve JSON from {url}: {last_error}"
-    ) from last_error
+    raise RuntimeError(f"Unable to retrieve JSON from {url}: {last_error}") from last_error
+
 
 def channel_name_to_latin(value: Any) -> str:
     greek = {
@@ -463,13 +469,25 @@ def build_xml(
         "digea_id_map": digea_map,
     }
 
-def write_channel_ids(ids: list[str]) -> None:
-    """Write one XMLTV channel ID per line beside this Python script."""
-    output = Path(__file__).resolve().parent / "channel_ids.txt"
-    with output.open("w", encoding="utf-8", newline="\n") as handle:
-        for channel_id in ids:
-            handle.write(f"{channel_id}\n")
-    LOG.info("Channel IDs saved: %s", output)
+def write_channel_ids(ids: list[str], output: str | None = None) -> None:
+    """Atomically write channel IDs, by default beside the script."""
+    path = (
+        Path(output).expanduser().resolve() if output is not None
+        else Path(__file__).resolve().parent / "channel_ids.txt"
+    )
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, temp_name = tempfile.mkstemp(prefix=path.name + ".", dir=path.parent)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as handle:
+            handle.write("".join(f"{channel_id}\n" for channel_id in ids))
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(temp_name, path)
+    except Exception:
+        Path(temp_name).unlink(missing_ok=True)
+        raise
+    LOG.info("Channel IDs saved: %s", path)
+
 
 def write_xml_atomic(tree: ET.ElementTree, output: str) -> None:
     path = Path(output).expanduser().resolve()
@@ -514,7 +532,7 @@ cyta_language = "1"
 cyta_default_channel_chunk = 20
 
 
-def cyta_request_json(endpoint, params, timeout=30):
+def cyta_request_json(endpoint, params, timeout=30, retries=3):
     url = f"{cyta_base}/{endpoint}?{urllib.parse.urlencode(params, doseq=True)}"
     headers = {
         "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131.0 Safari/537.36",
@@ -528,18 +546,34 @@ def cyta_request_json(endpoint, params, timeout=30):
     if cookie:
         headers["Cookie"] = cookie
     req = urllib.request.Request(url, headers=headers)
-    try:
-        with urllib.request.urlopen(req, timeout=timeout) as response:
-            raw = response.read()
-            charset = response.headers.get_content_charset() or "utf-8"
-            return json.loads(raw.decode(charset))
-    except urllib.error.HTTPError as exc:
-        detail = exc.read(500).decode("utf-8", "replace")
-        raise RuntimeError(f"Η Cyta επέστρεψε HTTP {exc.code} για {endpoint}: {detail}") from exc
-    except urllib.error.URLError as exc:
-        raise RuntimeError(f"Αδυναμία σύνδεσης με τη Cyta ({endpoint}): {exc.reason}") from exc
-    except json.JSONDecodeError as exc:
-        raise RuntimeError(f"Η απάντηση του endpoint {endpoint} δεν είναι έγκυρο JSON.") from exc
+    last_error = None
+    for attempt in range(1, retries + 1):
+        status, content_type = "-", "-"
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as response:
+                status = response.status
+                content_type = response.headers.get("Content-Type", "-")
+                charset = response.headers.get_content_charset() or "utf-8"
+                return json.loads(response.read().decode(charset))
+        except urllib.error.HTTPError as exc:
+            last_error = exc
+            status = exc.code
+            content_type = exc.headers.get("Content-Type", "-") if exc.headers else "-"
+            exc.close()
+            # A permanent client error should not be retried.
+            if status not in (408, 429) and not 500 <= status < 600:
+                raise RuntimeError(f"Cyta {endpoint}: HTTP {status}") from exc
+        except (urllib.error.URLError, OSError, ValueError, UnicodeError) as exc:
+            last_error = exc
+        LOG.warning(
+            "Cyta %s attempt %s/%s: HTTP=%s content-type=%s error=%s",
+            endpoint, attempt, retries, status, content_type, last_error,
+        )
+        if attempt < retries:
+            wait = 2 ** attempt
+            LOG.info("Retrying Cyta %s in %ss", endpoint, wait)
+            time.sleep(wait)
+    raise RuntimeError(f"Cyta {endpoint} failed after {retries} attempts: {last_error}") from last_error
 
 
 def cyta_unwrap_list(data, preferred_keys=()):
@@ -768,24 +802,6 @@ def cyta_convert(epg, channels, categories, output):
     return len(seen_ids), count
 
 
-def main():
-    parser = argparse.ArgumentParser(description="Αυτόματο Cyta EPG -> XMLTV (Europe/Athens)")
-    parser.add_argument("--days", type=int, default=7, help="Πόσες ημέρες προγράμματος (προεπιλογή: 7)")
-    parser.add_argument("--language", default=cyta_language, help="Κωδικός γλώσσας API για το EPG (προεπιλογή: 1)")
-    parser.add_argument("--chunk-size", type=int, default=cyta_default_channel_chunk, help="Κανάλια ανά αίτημα EPG")
-    parser.add_argument("-o", "--output", default="epg.xml", help="Αρχείο XMLTV εξόδου")
-    args = parser.parse_args()
-    if args.days < 1 or args.days > 14:
-        parser.error("--days πρέπει να είναι από 1 έως 14.")
-    if args.chunk_size < 1 or args.chunk_size > 100:
-        parser.error("--chunk-size πρέπει να είναι από 1 έως 100.")
-
-    epg, channels, categories = cyta_fetch_all(args.days, args.language, args.chunk_size)
-    channel_count, programme_count = cyta_convert(epg, channels, categories, args.output)
-    print(f"Ολοκληρώθηκε: {programme_count} εκπομπές σε {channel_count} κανάλια -> {args.output}")
-
-
-
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description="Generate a combined DIGEA + MagentaTV + Cyta XMLTV EPG"
@@ -800,6 +816,14 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--output", default=DEFAULT_OUTPUT)
     parser.add_argument("--cyta-language", default="1", help="Cyta API language code")
     parser.add_argument("--cyta-chunk-size", type=int, default=20, help="Cyta channels per EPG request")
+    parser.add_argument(
+        "--fallback", metavar="XML",
+        help="Previous combined XMLTV, reused only for failed providers in --source all",
+    )
+    parser.add_argument(
+        "--channel-ids-output", metavar="FILE",
+        help="Optional path for the generated channel ID list",
+    )
     parser.add_argument("--verbose", action="store_true")
     args = parser.parse_args(argv)
     if not 1 <= args.days <= 14:
@@ -808,6 +832,124 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         parser.error("--cyta-chunk-size must be between 1 and 100")
     return args
 
+PROVIDERS = ("digea", "magenta", "cyta")
+
+
+def provider_for_channel(channel_id: str) -> str:
+    """Use the existing XMLTV ID naming conventions without renaming channels."""
+    if channel_id.endswith(".magenta"):
+        return "magenta"
+    if channel_id.endswith(".cyta"):
+        return "cyta"
+    return "digea"
+
+
+def validate_provider(root: ET.Element, provider: str) -> None:
+    if root.tag != "tv":
+        raise ValueError(f"{provider}: invalid XMLTV root")
+    ids = [node.attrib["id"] for node in root.findall("channel")]
+    programmes = root.findall("programme")
+    if not ids or not programmes:
+        raise ValueError(f"{provider}: no channels or programmes")
+    known_ids = set(ids)
+    if len(known_ids) != len(ids):
+        raise ValueError(f"{provider}: duplicate channel IDs")
+    if any(provider_for_channel(cid) != provider for cid in ids):
+        raise ValueError(f"{provider}: unexpected channel ID suffix")
+    if any(node.get("channel") not in known_ids for node in programmes):
+        raise ValueError(f"{provider}: programmes reference unknown channels")
+
+
+def fetch_provider_xml(provider: str, args: argparse.Namespace) -> tuple[ET.Element, int]:
+    """Fetch and convert a provider independently; never merge a failed conversion."""
+    if provider == "digea":
+        tree, stats = build_xml("digea", fetch_digea(args.days), None)
+        root, skipped = tree.getroot(), stats["skipped"]
+    elif provider == "magenta":
+        tree, stats = build_xml("magenta", None, fetch_magenta(args.days))
+        root, skipped = tree.getroot(), stats["skipped"]
+    else:
+        data = cyta_fetch_all(args.days, args.cyta_language, args.cyta_chunk_size)
+        with tempfile.TemporaryDirectory() as temp_dir:
+            path = Path(temp_dir) / "cyta.xml"
+            cyta_convert(*data, str(path))
+            root = ET.parse(path).getroot()
+        skipped = 0
+
+    validate_provider(root, provider)
+    LOG.info(
+        "%s: fresh XMLTV: %s channels, %s programmes",
+        provider, len(root.findall("channel")), len(root.findall("programme")),
+    )
+    return root, skipped
+
+
+def read_fallback(path: str | None) -> ET.Element | None:
+    if not path:
+        return None
+    try:
+        root = ET.parse(path).getroot()
+        if root.tag != "tv":
+            raise ValueError("Not an XMLTV document")
+        return root
+    except (OSError, ET.ParseError, ValueError) as exc:
+        LOG.warning("No usable fallback XML (%s): %s", path, exc)
+        return None
+
+
+def fallback_provider(
+    previous: ET.Element, provider: str, now: datetime, days: int
+) -> ET.Element:
+    """Retain only currently airing/future cached programmes in the requested window."""
+    cutoff = datetime.combine(
+        now.astimezone(ATHENS).date() + timedelta(days=days), dt_time.min, tzinfo=ATHENS
+    )
+    root = ET.Element("tv")
+    channels = [
+        channel for channel in previous.findall("channel")
+        if channel.get("id") and provider_for_channel(channel.attrib["id"]) == provider
+    ]
+    known = {channel.attrib["id"] for channel in channels}
+    root.extend(channels)
+    seen = set()
+    for programme in previous.findall("programme"):
+        if programme.get("channel") not in known:
+            continue
+        try:
+            start = datetime.strptime(programme.attrib["start"], "%Y%m%d%H%M%S %z")
+            stop = datetime.strptime(programme.attrib["stop"], "%Y%m%d%H%M%S %z")
+        except (KeyError, ValueError):
+            continue
+        if start >= stop or stop <= now or start >= cutoff:
+            continue
+        # The previous file is normally sorted and de-duplicated by CI.
+        key = (programme.attrib["channel"], start, stop)
+        if key in seen:
+            continue
+        seen.add(key)
+        root.append(programme)
+    validate_provider(root, provider)
+    return root
+
+
+def merge_provider_xml(roots: list[ET.Element]) -> ET.ElementTree:
+    tree, _ = build_xml("all", None, None)
+    root = tree.getroot()
+    channels = [node for source in roots for node in source.findall("channel")]
+    programmes = [node for source in roots for node in source.findall("programme")]
+    ids = {node.attrib["id"] for node in channels}
+    if not channels or not programmes:
+        raise ValueError("Refusing to publish an empty EPG")
+    if len(ids) != len(channels):
+        raise ValueError("Duplicate XMLTV channel IDs across providers")
+    if any(node.get("channel") not in ids for node in programmes):
+        raise ValueError("Programmes reference unknown channels")
+    programmes.sort(key=lambda node: (node.get("start", ""), node.get("channel", "")))
+    root.extend(channels)
+    root.extend(programmes)
+    return tree
+
+
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
     logging.basicConfig(
@@ -815,83 +957,59 @@ def main(argv: list[str] | None = None) -> int:
         format="%(asctime)s %(levelname)s %(message)s",
     )
     try:
-        # Fetch all selected providers concurrently.
-        with ThreadPoolExecutor(max_workers=3) as pool:
-            digea_future = (
-                pool.submit(fetch_digea, args.days)
-                if args.source in ("digea", "all") else None
-            )
-            magenta_future = (
-                pool.submit(fetch_magenta, args.days)
-                if args.source in ("magenta", "all") else None
-            )
-            cyta_future = (
-                pool.submit(
-                    cyta_fetch_all, args.days, args.cyta_language,
-                    args.cyta_chunk_size
-                ) if args.source in ("cyta", "all") else None
-            )
-            digea_data = digea_future.result() if digea_future else None
-            magenta_data = magenta_future.result() if magenta_future else None
-            cyta_data = cyta_future.result() if cyta_future else None
+        selected = PROVIDERS if args.source == "all" else (args.source,)
+        fresh: dict[str, ET.Element] = {}
+        failed: dict[str, Exception] = {}
+        skipped = 0
+        with ThreadPoolExecutor(max_workers=len(selected)) as pool:
+            futures = {provider: pool.submit(fetch_provider_xml, provider, args)
+                       for provider in selected}
+            for provider, future in futures.items():
+                try:
+                    root, count = future.result()
+                    fresh[provider] = root
+                    skipped += count
+                except Exception as exc:
+                    failed[provider] = exc
+                    LOG.warning("%s FAILED: %s", provider, exc, exc_info=True)
 
-        # Build the DIGEA/MagentaTV part using the original implementation.
-        base_source = args.source if args.source in ("digea", "magenta", "all") else "digea"
-        tree, stats = build_xml(base_source, digea_data, magenta_data)
+        # A single-provider request must succeed; an all-provider outage must
+        # never overwrite or republish the previous EPG.
+        if not fresh:
+            raise RuntimeError("No selected provider returned usable fresh XMLTV")
 
-        # Convert Cyta through its original XMLTV converter, then merge its nodes.
-        if cyta_data is not None:
-            cyta_epg, cyta_channels, cyta_categories = cyta_data
-            with tempfile.TemporaryDirectory() as temp_dir:
-                cyta_path = Path(temp_dir) / "cyta.xml"
-                cyta_channel_count, cyta_programme_count = cyta_convert(
-                    cyta_epg, cyta_channels, cyta_categories, str(cyta_path)
-                )
-                cyta_root = ET.parse(cyta_path).getroot()
-                root = tree.getroot()
-                current_ids = {
-                    node.attrib["id"] for node in root.findall("channel")
-                    if "id" in node.attrib
-                }
-                incoming_ids = {
-                    node.attrib["id"] for node in cyta_root.findall("channel")
-                    if "id" in node.attrib
-                }
-                collisions = current_ids.intersection(incoming_ids)
-                if collisions:
-                    raise ValueError(
-                        "Duplicate XMLTV channel IDs across providers: "
-                        + ", ".join(sorted(collisions))
-                    )
-                for node in list(cyta_root):
-                    if node.tag in ("channel", "programme"):
-                        root.append(node)
+        recovered: dict[str, ET.Element] = {}
+        if failed:
+            previous = read_fallback(args.fallback)
+            now = datetime.now(ATHENS)
+            for provider in failed:
+                if previous is not None:
+                    try:
+                        recovered[provider] = fallback_provider(previous, provider, now, args.days)
+                        LOG.warning(
+                            "%s: USING FALLBACK (%s programmes; horizon may be shorter)",
+                            provider, len(recovered[provider].findall("programme")),
+                        )
+                    except (ValueError, KeyError) as exc:
+                        LOG.warning("%s: fallback unusable: %s", provider, exc)
+                if provider not in recovered:
+                    LOG.warning("%s: OMITTED (no usable fallback)", provider)
 
-            channels = [node for node in tree.getroot() if node.tag == "channel"]
-            programmes = [node for node in tree.getroot() if node.tag == "programme"]
-            programmes.sort(key=lambda node: (
-                node.attrib.get("start", ""), node.attrib.get("channel", "")
-            ))
-            tree.getroot()[:] = channels + programmes
-            stats["channels"] += cyta_channel_count
-            stats["programmes"] += cyta_programme_count
-            stats["channel_ids"] = [node.attrib["id"] for node in channels]
-
+        roots = [fresh.get(provider, recovered.get(provider)) for provider in selected]
+        tree = merge_provider_xml([root for root in roots if root is not None])
+        ids = [node.attrib["id"] for node in tree.getroot().findall("channel")]
         ET.indent(tree, space="  ")
         write_xml_atomic(tree, args.output)
-        write_channel_ids(stats["channel_ids"])
+        write_channel_ids(ids, args.channel_ids_output)
+        state = "DEGRADED" if failed else "SUCCESS"
         LOG.info(
-            "SUCCESS: source=%s days=%s channels=%s programmes=%s "
-            "skipped=%s output=%s",
-            args.source,
-            args.days,
-            stats["channels"],
-            stats["programmes"],
-            stats["skipped"],
+            "%s: fresh=%s fallback=%s omitted=%s channels=%s programmes=%s skipped=%s output=%s",
+            state, ",".join(fresh) or "-", ",".join(recovered) or "-",
+            ",".join(p for p in failed if p not in recovered) or "-",
+            len(ids), len(tree.getroot().findall("programme")), skipped,
             Path(args.output).resolve(),
         )
         return 0
-
     except Exception as exc:
         LOG.exception("EPG generation failed: %s", exc)
         return 1
