@@ -16,6 +16,7 @@ import unicodedata
 import xml.etree.ElementTree as ET
 from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
 from datetime import datetime, time as dt_time, timedelta, timezone
 from pathlib import Path
 from typing import Any
@@ -537,7 +538,7 @@ def validate_cyta_proxy(proxy_url: str) -> str:
     try:
         parts = urllib.parse.urlsplit(proxy_url)
         valid = (
-            parts.scheme.lower() in ("http", "https", "socks5", "socks5h")
+            parts.scheme.lower() in ("http", "https", "socks4", "socks4a", "socks5", "socks5h")
             and bool(parts.hostname)
             and parts.port is not None
             and 1 <= parts.port <= 65535
@@ -551,12 +552,12 @@ def validate_cyta_proxy(proxy_url: str) -> str:
     if not valid:
         raise RuntimeError(
             "Invalid CYTA_PROXY: expected http(s)://HOST:PORT or "
-            "socks5(h)://HOST:PORT (optional URL-encoded credentials)"
+            "socks4(a)://HOST:PORT or socks5(h)://HOST:PORT (optional URL-encoded credentials)"
         )
     return proxy_url
 
 
-def cyta_proxy_request_json(endpoint, url, headers, proxy_url, timeout, retries):
+def cyta_proxy_request_json(endpoint, url, headers, proxy_url, timeout, retries, *, shared_session=None):
     """Use a private session for Cyta only; do not inherit global proxy settings."""
     proxy_url = validate_cyta_proxy(proxy_url)
     scheme = urllib.parse.urlsplit(proxy_url).scheme.lower()
@@ -565,11 +566,16 @@ def cyta_proxy_request_json(endpoint, url, headers, proxy_url, timeout, retries)
     public_headers = {key: value for key, value in headers.items()
                       if key.lower() not in ("cookie", "authorization", "proxy-authorization")}
     last_error = "no request"
-    with requests.Session() as session:
+    # Reuse the provider's connection pool when available. Standalone calls
+    # still own/close a new private session. Never send provider cookies via
+    # a proxy, even if a previous response attempted to set one.
+    session_context = nullcontext(shared_session) if shared_session is not None else requests.Session()
+    with session_context as session:
         session.trust_env = False
         for attempt in range(1, retries + 1):
             status, content_type = "-", "-"
             try:
+                session.cookies.clear()
                 # Proxy credentials are handled by requests itself. Do not
                 # redirect to different hosts or weaken TLS verification.
                 with session.get(
@@ -601,7 +607,7 @@ def cyta_proxy_request_json(endpoint, url, headers, proxy_url, timeout, retries)
                 endpoint, scheme, attempt, retries, status, content_type, last_error,
             )
             if attempt < retries:
-                wait = 2 ** attempt
+                wait = min(2 ** attempt, 16)
                 LOG.info("Retrying Cyta %s via proxy in %ss", endpoint, wait)
                 time.sleep(wait)
     raise RuntimeError(
@@ -609,7 +615,7 @@ def cyta_proxy_request_json(endpoint, url, headers, proxy_url, timeout, retries)
     ) from None
 
 
-def cyta_request_json(endpoint, params, timeout=30, retries=3):
+def cyta_request_json(endpoint, params, timeout=30, retries=3, *, shared_session=None):
     url = f"{cyta_base}/{endpoint}?{urllib.parse.urlencode(params, doseq=True)}"
     headers = {
         "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131.0 Safari/537.36",
@@ -619,7 +625,7 @@ def cyta_request_json(endpoint, params, timeout=30, retries=3):
     }
     proxy_url = os.environ.get("CYTA_PROXY", "").strip()
     if proxy_url:
-        return cyta_proxy_request_json(endpoint, url, headers, proxy_url, timeout, retries)
+        return cyta_proxy_request_json(endpoint, url, headers, proxy_url, timeout, retries, shared_session=shared_session)
 
     # Προαιρετικά: cookie μόνο κατά την απευθείας σύνδεση.
     cookie = os.environ.get("CYTA_COOKIE")
@@ -650,7 +656,7 @@ def cyta_request_json(endpoint, params, timeout=30, retries=3):
             endpoint, attempt, retries, status, content_type, last_error,
         )
         if attempt < retries:
-            wait = 2 ** attempt
+            wait = min(2 ** attempt, 16)
             LOG.info("Retrying Cyta %s in %ss", endpoint, wait)
             time.sleep(wait)
     raise RuntimeError(f"Cyta {endpoint} failed after {retries} attempts: {last_error}") from last_error
@@ -756,15 +762,31 @@ def cyta_add_text(parent, tag, value):
     return child
 
 
-def cyta_fetch_all(days, language, chunk_size):
+def cyta_fetch_all(days, language, chunk_size, *, retries=3, channel_limit=None):
+    proxy_url = os.environ.get("CYTA_PROXY", "").strip()
+    if proxy_url:
+        validate_cyta_proxy(proxy_url)
+        with requests.Session() as session:
+            session.trust_env = False
+            return _cyta_fetch_all(days, language, chunk_size, retries=retries,
+                                   channel_limit=channel_limit, shared_session=session)
+    return _cyta_fetch_all(days, language, chunk_size, retries=retries,
+                           channel_limit=channel_limit)
+
+
+def _cyta_fetch_all(days, language, chunk_size, *, retries, channel_limit, shared_session=None):
+    def fetch(endpoint, params):
+        return cyta_request_json(endpoint, params, retries=retries,
+                                 shared_session=shared_session)
+
     print("Λήψη λίστας καναλιών...")
-    channels_raw = cyta_request_json("fetchChannels", {"language": language})
+    channels_raw = fetch("fetchChannels", {"language": language})
     channels = cyta_unwrap_list(channels_raw, ("channels", "channelList", "data"))
     if not channels:
         raise RuntimeError("Η Cyta δεν επέστρεψε κανάλια.")
 
     print("Λήψη κατηγοριών...")
-    categories_raw = cyta_request_json("fetchChannelCategories", {"language": language})
+    categories_raw = fetch("fetchChannelCategories", {"language": language})
     categories = cyta_unwrap_list(categories_raw, ("categories", "channelCategories", "data"))
 
     channel_ids = []
@@ -776,6 +798,13 @@ def cyta_fetch_all(days, language, chunk_size):
     channel_ids = list(dict.fromkeys(channel_ids))
     if not channel_ids:
         raise RuntimeError("Δεν βρέθηκαν channel IDs στη λίστα καναλιών.")
+
+    if channel_limit is not None:
+        channel_ids = channel_ids[:channel_limit]
+        selected = set(channel_ids)
+        channels = [item for item in channels if isinstance(item, dict)
+                    and str(cyta_first_value(item, ("id", "channelId", "channelID"))) in selected]
+        LOG.info("Cyta diagnostic: limited to %d channels", len(channel_ids))
 
     merged = {}
     today = datetime.now(cyta_tz).date()
@@ -789,7 +818,10 @@ def cyta_fetch_all(days, language, chunk_size):
 
         for pos in range(0, len(channel_ids), chunk_size):
             batch = channel_ids[pos:pos + chunk_size]
-            epg_raw = cyta_request_json("fetchEpg", {
+            LOG.info("Cyta %s: batch %d/%d (%d channels)", local_day,
+                     pos // chunk_size + 1, (len(channel_ids) + chunk_size - 1) // chunk_size,
+                     len(batch))
+            epg_raw = fetch("fetchEpg", {
                 "startTimeEpoch": start_ms,
                 "endTimeEpoch": end_ms,
                 "language": language,
@@ -1074,6 +1106,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--output", default=DEFAULT_OUTPUT)
     parser.add_argument("--cyta-language", default="1", help="Cyta API language code")
     parser.add_argument("--cyta-chunk-size", type=int, default=20, help="Cyta channels per EPG request")
+    parser.add_argument("--cyta-retries", type=int, default=3, help="Cyta attempts per request (1-6)")
+    parser.add_argument("--cyta-channel-limit", type=int, help="Cyta-only diagnostic: fetch just the first N channels")
     parser.add_argument(
         "--fallback", metavar="XML",
         help="Previous combined XMLTV, reused only for failed providers in --source all",
@@ -1088,6 +1122,17 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         parser.error("--days must be between 1 and 14")
     if not 1 <= args.cyta_chunk_size <= 100:
         parser.error("--cyta-chunk-size must be between 1 and 100")
+    if not 1 <= args.cyta_retries <= 6:
+        parser.error("--cyta-retries must be between 1 and 6")
+    if args.cyta_channel_limit is not None:
+        if not 1 <= args.cyta_channel_limit <= 100:
+            parser.error("--cyta-channel-limit must be between 1 and 100")
+        if args.source != "cyta":
+            parser.error("--cyta-channel-limit requires --source cyta")
+        if (Path(args.output).resolve() == Path(DEFAULT_OUTPUT).resolve()
+                or args.channel_ids_output is None
+                or Path(args.channel_ids_output).resolve() == Path(__file__).resolve().with_name("channel_ids.txt")):
+            parser.error("Diagnostic requires separate --output and --channel-ids-output paths")
     return args
 
 PROVIDERS = ("digea", "magenta", "cyta", "cablenet")
@@ -1134,7 +1179,8 @@ def fetch_provider_xml(
     elif provider == "cablenet":
         root, skipped, missing_dates = build_cablenet_xml(args.days)
     elif provider == "cyta":
-        data = cyta_fetch_all(args.days, args.cyta_language, args.cyta_chunk_size)
+        data = cyta_fetch_all(args.days, args.cyta_language, args.cyta_chunk_size,
+                              retries=args.cyta_retries, channel_limit=args.cyta_channel_limit)
         with tempfile.TemporaryDirectory() as temp_dir:
             path = Path(temp_dir) / "cyta.xml"
             cyta_convert(*data, str(path))
