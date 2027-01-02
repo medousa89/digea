@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Combined DIGEA + MagentaTV + Cyta XMLTV generator.
+"""Combined DIGEA + MagentaTV + Cyta + Cablenet XMLTV generator.
 
 Parallel fetching is used for daily schedules and for all selected providers.
 The XMLTV output format and provider-specific parsing are kept compatible
@@ -33,7 +33,7 @@ MAGENTA_API = MAGENTA_BASE_URL + "/api/channels/schedule"
 ATHENS = ZoneInfo("Europe/Athens")
 UTC = timezone.utc
 DEFAULT_OUTPUT = "epg.xml"
-# Four concurrent day requests per provider; both providers run concurrently.
+# Four concurrent day requests per provider; all selected providers run concurrently.
 DAY_WORKERS = 4
 LOG = logging.getLogger("epg")
 
@@ -371,7 +371,7 @@ def build_xml(
     magenta: list[dict] | None,
 ) -> tuple[ET.ElementTree, dict]:
     root = ET.Element("tv", {
-        "generator-info-name": "DIGEA + MagentaTV + Cyta XMLTV Generator",
+        "generator-info-name": "DIGEA + MagentaTV + Cyta + Cablenet XMLTV Generator",
         "generator-info-url": "https://github.com/",
         "source-info-name": datetime.now(ZoneInfo("Europe/Athens")).strftime("%d/%m/%Y %H:%M:%S"),
     })
@@ -532,6 +532,83 @@ cyta_language = "1"
 cyta_default_channel_chunk = 20
 
 
+def validate_cyta_proxy(proxy_url: str) -> str:
+    """Accept an explicitly configured proxy; never log its URL or credentials."""
+    try:
+        parts = urllib.parse.urlsplit(proxy_url)
+        valid = (
+            parts.scheme.lower() in ("http", "https", "socks5", "socks5h")
+            and bool(parts.hostname)
+            and parts.port is not None
+            and 1 <= parts.port <= 65535
+            and parts.path in ("", "/")
+            and not parts.query
+            and not parts.fragment
+            and not any(ch.isspace() for ch in proxy_url)
+        )
+    except ValueError:
+        valid = False
+    if not valid:
+        raise RuntimeError(
+            "Invalid CYTA_PROXY: expected http(s)://HOST:PORT or "
+            "socks5(h)://HOST:PORT (optional URL-encoded credentials)"
+        )
+    return proxy_url
+
+
+def cyta_proxy_request_json(endpoint, url, headers, proxy_url, timeout, retries):
+    """Use a private session for Cyta only; do not inherit global proxy settings."""
+    proxy_url = validate_cyta_proxy(proxy_url)
+    scheme = urllib.parse.urlsplit(proxy_url).scheme.lower()
+    # The public API requires no Cyta authentication cookie. Avoid sending any
+    # existing cookie through the proxy. The standard TLS checks remain enabled.
+    public_headers = {key: value for key, value in headers.items()
+                      if key.lower() not in ("cookie", "authorization", "proxy-authorization")}
+    last_error = "no request"
+    with requests.Session() as session:
+        session.trust_env = False
+        for attempt in range(1, retries + 1):
+            status, content_type = "-", "-"
+            try:
+                # Proxy credentials are handled by requests itself. Do not
+                # redirect to different hosts or weaken TLS verification.
+                with session.get(
+                    url,
+                    headers=public_headers,
+                    proxies={"https": proxy_url},
+                    timeout=(timeout, timeout),
+                    verify=True,
+                    allow_redirects=False,
+                ) as response:
+                    status = response.status_code
+                    content_type = response.headers.get("Content-Type", "-")
+                    if 200 <= status < 300:
+                        return response.json()
+                    if status not in (408, 429) and not 500 <= status < 600:
+                        raise RuntimeError(f"Cyta {endpoint} via proxy: HTTP {status}")
+                    last_error = f"HTTP {status}"
+            except (requests.RequestException, ValueError) as exc:
+                # Exception text may include the URL of an authenticated proxy.
+                # Log only the exception's class and suppress chained details.
+                last_error = type(exc).__name__
+                if isinstance(exc, requests.exceptions.InvalidSchema):
+                    raise RuntimeError(
+                        "Cyta proxy protocol unavailable; install requests[socks] for SOCKS"
+                    ) from None
+
+            LOG.warning(
+                "Cyta %s via %s proxy attempt %s/%s: HTTP=%s content-type=%s error=%s",
+                endpoint, scheme, attempt, retries, status, content_type, last_error,
+            )
+            if attempt < retries:
+                wait = 2 ** attempt
+                LOG.info("Retrying Cyta %s via proxy in %ss", endpoint, wait)
+                time.sleep(wait)
+    raise RuntimeError(
+        f"Cyta {endpoint} via proxy failed after {retries} attempts: {last_error}"
+    ) from None
+
+
 def cyta_request_json(endpoint, params, timeout=30, retries=3):
     url = f"{cyta_base}/{endpoint}?{urllib.parse.urlencode(params, doseq=True)}"
     headers = {
@@ -540,8 +617,11 @@ def cyta_request_json(endpoint, params, timeout=30, retries=3):
         "Accept-Language": "el-GR,el;q=0.9,en-US;q=0.8,en;q=0.7",
         "Referer": "https://epg.cyta.com.cy/tv-guide/el",
     }
-    # Προαιρετικά: ο χρήστης μπορεί να ορίσει δικό του cookie στο περιβάλλον,
-    # χωρίς να αποθηκεύεται μέσα στο script.
+    proxy_url = os.environ.get("CYTA_PROXY", "").strip()
+    if proxy_url:
+        return cyta_proxy_request_json(endpoint, url, headers, proxy_url, timeout, retries)
+
+    # Προαιρετικά: cookie μόνο κατά την απευθείας σύνδεση.
     cookie = os.environ.get("CYTA_COOKIE")
     if cookie:
         headers["Cookie"] = cookie
@@ -802,12 +882,190 @@ def cyta_convert(epg, channels, categories, output):
     return len(seen_ids), count
 
 
+# --- Cablenet: the public TV guide publishes one JSON file per UTC date. ---
+CABLENET_GUIDE = "https://cablenet.com.cy/tv/tv-guide/"
+CABLENET_PLUGIN = "https://cablenet.com.cy/wp-content/plugins/tv-guide-plugin/"
+CABLENET_DATA = CABLENET_PLUGIN + "data/"
+CABLENET_LOGOS = CABLENET_PLUGIN + "assets/logos/"
+
+
+def cablenet_text(value: Any) -> str:
+    """Remove only characters that XML 1.0 cannot represent."""
+    if not isinstance(value, str):
+        return ""
+    return re.sub(
+        r"[^\x09\x0A\x0D\x20-\uD7FF\uE000-\uFFFD\U00010000-\U0010FFFF]", "", value
+    ).strip()
+
+
+def parse_cablenet_day(payload: Any) -> tuple[dict[str, str], list[tuple], int]:
+    """Normalize the observed public guide structure; timestamps must carry offsets."""
+    if isinstance(payload, dict):
+        rows = payload.values()
+    elif isinstance(payload, list):
+        rows = payload
+    else:
+        raise ValueError("Cablenet: unexpected JSON structure")
+
+    channels: dict[str, str] = {}
+    programmes: list[tuple] = []
+    skipped = 0
+    for channel in rows:
+        if not isinstance(channel, dict):
+            skipped += 1
+            continue
+        cid = str(channel.get("id") or "").strip()
+        name = cablenet_text(channel.get("ch"))
+        if not cid or not name or not re.fullmatch(r"[A-Za-z0-9_-]+", cid):
+            skipped += 1
+            continue
+        channels[cid] = name
+        entries = channel.get("pr") or []
+        if not isinstance(entries, list):
+            skipped += 1
+            continue
+        for item in entries:
+            if not isinstance(item, dict):
+                skipped += 1
+                continue
+            try:
+                title = cablenet_text(item.get("ti"))
+                start = datetime.fromisoformat(str(item["df"]).replace("Z", "+00:00"))
+                stop = datetime.fromisoformat(str(item["dt"]).replace("Z", "+00:00"))
+                if not title or start.tzinfo is None or stop.tzinfo is None or stop <= start:
+                    raise ValueError("Invalid title or interval")
+            except (KeyError, ValueError, TypeError):
+                skipped += 1
+                continue
+            description = cablenet_text(item.get("ld")) or cablenet_text(item.get("sd"))
+            programmes.append((cid, start.astimezone(UTC), stop.astimezone(UTC), title, description))
+    if not channels or not programmes:
+        raise ValueError("Cablenet: no usable channels/programmes in JSON")
+    return channels, programmes, skipped
+
+
+def fetch_cablenet_day(day: date) -> tuple[dict[str, str], list[tuple], int] | None:
+    url = CABLENET_DATA + f"epg{day.isoformat()}.json"
+    with make_session(CABLENET_GUIDE) as session:
+        last_error = None
+        for attempt in range(1, 4):
+            response = None
+            try:
+                response = session.get(url, timeout=(15, 45))
+                # The last requested date may not have been published yet.
+                if response.status_code == 404:
+                    LOG.warning("Cablenet %s: daily JSON not available (HTTP 404)", day)
+                    return None
+                if 400 <= response.status_code < 500 and response.status_code not in (408, 429):
+                    raise RuntimeError(f"Cablenet {day}: HTTP {response.status_code}")
+                response.raise_for_status()
+                result = parse_cablenet_day(response.json())
+                LOG.info(
+                    "Cablenet %s UTC: %s channels, %s programmes, %s skipped",
+                    day, len(result[0]), len(result[1]), result[2],
+                )
+                return result
+            except (requests.RequestException, ValueError) as exc:
+                last_error = exc
+                LOG.warning(
+                    "Cablenet %s attempt %s/3: HTTP=%s content-type=%s error=%s",
+                    day, attempt,
+                    response.status_code if response is not None else "-",
+                    response.headers.get("Content-Type", "-") if response is not None else "-",
+                    exc,
+                )
+                if attempt < 3:
+                    time.sleep(2 ** attempt)
+        raise RuntimeError(f"Cablenet {day}: exhausted retries: {last_error}") from last_error
+
+
+def build_cablenet_xml(
+    days: int, *, today: date | None = None
+) -> tuple[ET.Element, int, tuple[str, ...]]:
+    # Align to Athens calendar dates, just like DIGEA. The UTC date preceding
+    # today is required for midnight/early-morning listings in Cyprus/Greece.
+    today = today or datetime.now(ATHENS).date()
+    window_start = datetime.combine(today, dt_time.min, tzinfo=ATHENS).astimezone(UTC)
+    window_end = datetime.combine(today + timedelta(days=days), dt_time.min, tzinfo=ATHENS).astimezone(UTC)
+    first_day = window_start.date()
+    last_day = (window_end - timedelta(microseconds=1)).date()
+    utc_days = [
+        first_day + timedelta(days=offset)
+        for offset in range((last_day - first_day).days + 1)
+    ]
+    channel_names: dict[str, str] = {}
+    programmes: dict[tuple, tuple] = {}
+    missing: list[str] = []
+    skipped = 0
+
+    with ThreadPoolExecutor(max_workers=min(DAY_WORKERS, len(utc_days))) as pool:
+        futures = {day: pool.submit(fetch_cablenet_day, day) for day in utc_days}
+        for day, future in futures.items():
+            try:
+                result = future.result()
+                if result is None:
+                    missing.append(day.isoformat())
+                    continue
+                names, entries, invalid = result
+            except Exception as exc:
+                missing.append(day.isoformat())
+                LOG.warning("Cablenet %s: daily download failed: %s", day, exc)
+                continue
+            skipped += invalid
+            channel_names.update(names)
+            for entry in entries:
+                cid, start, stop, title, description = entry
+                if stop <= window_start or start >= window_end:
+                    continue
+                key = (cid, start, stop)
+                previous = programmes.get(key)
+                if previous is None or (not previous[4] and description):
+                    programmes[key] = entry
+
+    if not programmes:
+        raise RuntimeError("Cablenet: no fresh programmes within the requested date range")
+
+    root = ET.Element("tv")
+    # Keep names consistent with the existing EPG, and add a provider suffix.
+    # A source ID suffix disambiguates any repeated normalized names.
+    bases = {cid: channel_name_to_latin(name) for cid, name in channel_names.items()}
+    base_counts: dict[str, int] = defaultdict(int)
+    for base in bases.values():
+        base_counts[base] += 1
+    xml_ids: dict[str, str] = {}
+    for cid in sorted(channel_names, key=lambda x: (channel_names[x].casefold(), x)):
+        base = bases[cid]
+        xml_id = f"{base}_{cid}.cablenet" if base_counts[base] > 1 else f"{base}.cablenet"
+        xml_ids[cid] = xml_id
+        node = ET.SubElement(root, "channel", {"id": xml_id})
+        ET.SubElement(node, "display-name").text = channel_names[cid]
+        ET.SubElement(node, "icon", {"src": CABLENET_LOGOS + cid + ".png"})
+
+    for cid, start, stop, title, description in sorted(
+        programmes.values(), key=lambda entry: (entry[1], entry[0], entry[2])
+    ):
+        node = ET.SubElement(root, "programme", {
+            "channel": xml_ids[cid],
+            "start": xmltv_time(start),
+            "stop": xmltv_time(stop),
+        })
+        ET.SubElement(node, "title").text = title
+        if description:
+            ET.SubElement(node, "desc").text = description
+
+    LOG.info(
+        "Cablenet coverage: %s/%s UTC files; unavailable=%s",
+        len(utc_days) - len(missing), len(utc_days), ",".join(missing) or "-",
+    )
+    return root, skipped, tuple(missing)
+
+
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="Generate a combined DIGEA + MagentaTV + Cyta XMLTV EPG"
+        description="Generate a combined DIGEA + MagentaTV + Cyta + Cablenet XMLTV EPG"
     )
     parser.add_argument(
-        "--source", choices=("digea", "magenta", "cyta", "all"), default="all"
+        "--source", choices=("digea", "magenta", "cyta", "cablenet", "all"), default="all"
     )
     parser.add_argument(
         "--days", type=int, default=7,
@@ -832,7 +1090,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         parser.error("--cyta-chunk-size must be between 1 and 100")
     return args
 
-PROVIDERS = ("digea", "magenta", "cyta")
+PROVIDERS = ("digea", "magenta", "cyta", "cablenet")
 
 
 def provider_for_channel(channel_id: str) -> str:
@@ -841,6 +1099,8 @@ def provider_for_channel(channel_id: str) -> str:
         return "magenta"
     if channel_id.endswith(".cyta"):
         return "cyta"
+    if channel_id.endswith(".cablenet"):
+        return "cablenet"
     return "digea"
 
 
@@ -860,28 +1120,35 @@ def validate_provider(root: ET.Element, provider: str) -> None:
         raise ValueError(f"{provider}: programmes reference unknown channels")
 
 
-def fetch_provider_xml(provider: str, args: argparse.Namespace) -> tuple[ET.Element, int]:
+def fetch_provider_xml(
+    provider: str, args: argparse.Namespace
+) -> tuple[ET.Element, int, tuple[str, ...]]:
     """Fetch and convert a provider independently; never merge a failed conversion."""
+    missing_dates: tuple[str, ...] = ()
     if provider == "digea":
         tree, stats = build_xml("digea", fetch_digea(args.days), None)
         root, skipped = tree.getroot(), stats["skipped"]
     elif provider == "magenta":
         tree, stats = build_xml("magenta", None, fetch_magenta(args.days))
         root, skipped = tree.getroot(), stats["skipped"]
-    else:
+    elif provider == "cablenet":
+        root, skipped, missing_dates = build_cablenet_xml(args.days)
+    elif provider == "cyta":
         data = cyta_fetch_all(args.days, args.cyta_language, args.cyta_chunk_size)
         with tempfile.TemporaryDirectory() as temp_dir:
             path = Path(temp_dir) / "cyta.xml"
             cyta_convert(*data, str(path))
             root = ET.parse(path).getroot()
         skipped = 0
+    else:
+        raise ValueError(f"Unknown provider: {provider}")
 
     validate_provider(root, provider)
     LOG.info(
         "%s: fresh XMLTV: %s channels, %s programmes",
         provider, len(root.findall("channel")), len(root.findall("programme")),
     )
-    return root, skipped
+    return root, skipped, missing_dates
 
 
 def read_fallback(path: str | None) -> ET.Element | None:
@@ -960,15 +1227,18 @@ def main(argv: list[str] | None = None) -> int:
         selected = PROVIDERS if args.source == "all" else (args.source,)
         fresh: dict[str, ET.Element] = {}
         failed: dict[str, Exception] = {}
+        partial: dict[str, tuple[str, ...]] = {}
         skipped = 0
         with ThreadPoolExecutor(max_workers=len(selected)) as pool:
             futures = {provider: pool.submit(fetch_provider_xml, provider, args)
                        for provider in selected}
             for provider, future in futures.items():
                 try:
-                    root, count = future.result()
+                    root, count, missing_dates = future.result()
                     fresh[provider] = root
                     skipped += count
+                    if missing_dates:
+                        partial[provider] = missing_dates
                 except Exception as exc:
                     failed[provider] = exc
                     LOG.warning("%s FAILED: %s", provider, exc, exc_info=True)
@@ -1001,11 +1271,12 @@ def main(argv: list[str] | None = None) -> int:
         ET.indent(tree, space="  ")
         write_xml_atomic(tree, args.output)
         write_channel_ids(ids, args.channel_ids_output)
-        state = "DEGRADED" if failed else "SUCCESS"
+        state = "DEGRADED" if failed or partial else "SUCCESS"
         LOG.info(
-            "%s: fresh=%s fallback=%s omitted=%s channels=%s programmes=%s skipped=%s output=%s",
+            "%s: fresh=%s fallback=%s omitted=%s partial=%s channels=%s programmes=%s skipped=%s output=%s",
             state, ",".join(fresh) or "-", ",".join(recovered) or "-",
             ",".join(p for p in failed if p not in recovered) or "-",
+            ",".join(partial) or "-",
             len(ids), len(tree.getroot().findall("programme")), skipped,
             Path(args.output).resolve(),
         )
