@@ -51,8 +51,7 @@ jobs:
           CYTA_PROXY: ${{ github.event_name != 'pull_request' && github.ref == 'refs/heads/main' && secrets.CYTA_PROXY || '' }}
         run: |
           rm -f epg.next.xml epg.sorted.xml epg.next.xml.xz channel_ids.next.txt
-          python epg.py --source all --days 7 --fallback epg.xml --output epg.next.xml --channel-ids-output channel_ids.next.txt
-
+          python epg.py --source all --days 7 --cyta-retries 5 --fallback epg.xml --output epg.next.xml --channel-ids-output channel_ids.next.txt
       - name: Validate generated XML
         run: |
           python - <<'PY'
