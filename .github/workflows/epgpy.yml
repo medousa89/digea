@@ -1,18 +1,17 @@
-
 name: Update combined EPG
 
 on:
   push:
   pull_request:
   schedule:
-    # Every day at 10:10 UTC
+    # Every day at 00:10 Europe/Athens
     - cron: "10 0 * * *"
       timezone: 'Europe/Athens'
   workflow_dispatch:
-  
+
 
 permissions:
-  contents: write 
+  contents: read
 
 concurrency:
   group: update-epg
@@ -29,7 +28,8 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
         with:
-          ref: ${{ github.ref_name }}
+          ref: ${{ github.event_name == 'pull_request' && github.sha || github.ref_name }}
+          persist-credentials: ${{ github.event_name != 'pull_request' && github.ref == 'refs/heads/main' }}
 
       - name: Set up Python
         uses: actions/setup-python@v5
@@ -40,35 +40,38 @@ jobs:
 
       - name: Install dependencies
         run: |
-          
+
           sudo apt-get update
           sudo apt-get install -y xmltv-util xz-utils
           python -m pip install --upgrade pip
           pip install -r requirements.txt
 
       - name: Generate combined XMLTV
+        env:
+          CYTA_PROXY: ${{ github.event_name != 'pull_request' && github.ref == 'refs/heads/main' && secrets.CYTA_PROXY || '' }}
         run: |
-          
-          rm -rf epg.xml.xz
-          rm -rf epg.xml
-          python epg.py --source all --days 7 --output epg.xml
+          rm -f epg.next.xml epg.sorted.xml epg.next.xml.xz channel_ids.next.txt
+          python epg.py --source all --days 7 --fallback epg.xml --output epg.next.xml --channel-ids-output channel_ids.next.txt
 
       - name: Validate generated XML
         run: |
           python - <<'PY'
           import xml.etree.ElementTree as ET
 
-          path = "epg.xml"
+          path = "epg.next.xml"
           root = ET.parse(path).getroot()
 
           assert root.tag == "tv", f"Unexpected root element: {root.tag}"
 
           channels = root.findall("channel")
           programmes = root.findall("programme")
+          assert channels and programmes, "Refusing to publish an empty EPG"
           ids = [channel.attrib["id"] for channel in channels]
 
           assert len(ids) == len(set(ids)), "Duplicate channel IDs found"
 
+          with open("channel_ids.next.txt", encoding="utf-8") as handle:
+              assert handle.read().splitlines() == ids, "Channel ID list differs from XML"
           known_ids = set(ids)
           dangling = [
               programme.attrib.get("channel")
@@ -83,31 +86,30 @@ jobs:
 
       - name: Sort and compress EPG
         run: |
-          tv_sort --by-channel --duplicate-error --output new.xml epg.xml
-          echo "<!-- time=$(TZ='Europe/Athens' date) -->" >> new.xml
-          mv new.xml epg.xml
-          cp epg.xml epg1.xml
-          xz -v epg.xml
-          mv epg1.xml epg.xml
+          tv_sort --by-channel --duplicate-error --output epg.sorted.xml epg.next.xml
+          echo "<!-- time=$(TZ='Europe/Athens' date) -->" >> epg.sorted.xml
+          python -c 'import xml.etree.ElementTree as ET; ET.parse("epg.sorted.xml")'
+          xz -c epg.sorted.xml > epg.next.xml.xz
+          xz -t epg.next.xml.xz
+          mv -f epg.sorted.xml epg.xml
+          mv -f epg.next.xml.xz epg.xml.xz
+          mv -f channel_ids.next.txt channel_ids.txt
+          rm -f epg.next.xml
 
       - name: Commit changes
+        if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
         run: |
-           git config --local user.name "${{ github.actor }}"
-           git config --local user.email "${{ github.actor }}@users.noreply.github.com"
-           git add  epg.xml epg.xml.xz channel_ids.txt
+          git config --local user.name "github-actions[bot]"
+          git config --local user.email "github-actions[bot]@users.noreply.github.com"
+          git add epg.xml epg.xml.xz channel_ids.txt
+          if ! git diff --cached --quiet; then
+            git commit -m "New EPG data from job ${{ github.run_number }}"
+            git pull --rebase origin main
+            git push origin HEAD:main
+          fi
 
-           git diff --cached --quiet || git commit -m "New EPG data from job ${{ github.run_number }}"
-
-           # Remove any remaining uncommitted changes
-           git reset --hard HEAD
-
-           # Synchronize with remote
-           git pull --rebase origin "${{ github.ref_name }}"
-
-            # Push changes
-            git push origin "${{ github.ref_name }}"
-
-      - name: Upload release  epg.xml.xz
+      - name: Upload release epg.xml.xz
+        if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
         uses: svenstaro/upload-release-action@v2
         with:
           repo_token: ${{ secrets.GITHUB_TOKEN }}
@@ -115,8 +117,9 @@ jobs:
           asset_name: "epg.xml.xz"
           tag: "epg"
           overwrite: true
-          
+
       - name: Upload epg.xml
+        if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
         uses: svenstaro/upload-release-action@v2
         with:
            repo_token: ${{ secrets.GITHUB_TOKEN }}
@@ -124,4 +127,3 @@ jobs:
            asset_name: "epg.xml"
            tag: "epg"
            overwrite: true
-
